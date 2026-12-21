@@ -1,0 +1,18 @@
+/build/
+/analysis/
+/internal/
+/docs/
+/host/third_party/
+__pycache__/
+*.pyc
+*.log
+*.dmp
+*.crash
+*.map
+*.app/
+/gangstar3.app v1.0.0/
+/iTunesArtwork
+/host/games/gangstar/gangstar3.ico
+screenshots/
+*.zip
+*.ipa

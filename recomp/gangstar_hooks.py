@@ -1,0 +1,35 @@
+HOT = (0xc32c0, 0xffb28, 0x109770, 0x1183bc, 0x12f73c, 0x163634, 0x2205e4, 0x28a5f4, 0x2a6cc8,
+       0x31edcc, 0x331504, 0x3accf8, 0x3c5530, 0x3ccf00, 0x3f4220, 0x42fa94)
+
+HUD_SKIP = 'if (recomp_hud_hidden(R0 - 4u)) { RET_SYNC(); return; }'
+
+HOOKS = {
+    0xcdd38: ('pre', ['if (recomp_hooks.lock_ipad2 && R0 == 0xFFFFFFFFu) R0 = recomp_profile_lock("ipad2");']),
+    0x473bd0: ('wrap', 'recomp_hooks.ipad3_scale', ['R0 = 0u;']),
+    0xafd2e: ('pre', ['if (recomp_hooks.lock_ipad2) { R6 = recomp_device_class(); goto L_bfe56; }']),
+    0x1030d0: ('pre', [HUD_SKIP]),
+    0x1045b0: ('pre', [HUD_SKIP]),
+    0x103f5c: ('pre', [HUD_SKIP]),
+    0x26d7b4: ('pre', [HUD_SKIP]),
+    0x170fa0: ('pre', [HUD_SKIP]),
+    0xa764: ('pre', ['recomp_glive_offline(LR); RET_SYNC(); return;']),
+    0x472702: ('wrap', 'recomp_pump_sleep()', []),
+    0x1c903a: ('pre', ['R0 = recomp_lock_drag();']),
+    0x1c91ac: ('pre', ['R0 = recomp_lock_drag();']),
+    0x1c91d2: ('pre', ['R0 = recomp_lock_drag();']),
+    0x2298ec: ('pre', ['recomp_tip_begin();']),
+    0xd742e: ('pre', ['recomp_lod_scale(R0);']),
+    0xf651c: ('pre', ['recomp_lod_ranges(LD32(SP + 0x20u), LD32(SP + 0x34u));']),
+    0xc5af4: ('pre', ['recomp_spawn_scale();']),
+    0xc928e: ('pre', ['c->V.f[0] = recomp_despawn_square(c->V.f[0]);']),
+    0x229adc: ('pre', ['recomp_tip_shown(LD32(SP + 0x1cu));']),
+    0x22a02c: ('pre', ['recomp_tip_closed();']),
+    0x23a55c: ('pre', ['recomp_tip_closed();']),
+    0x16ba50: ('pre', ['R0 = recomp_text(R5, R6, R4, R0);']),
+    0x16baa0: ('pre', ['R0 = recomp_text(R4, R6, R5, R0);']),
+    0x23302c: ('pre', ['recomp_title_done();']),
+    0x241730: ('pre', ['recomp_quit_game();']),
+    0x231e70: ('pre', ['recomp_continue_game();']),
+    0x206712: ('pre', ['SP = SP - 8u; ST32(SP, LD32(R1)); ST32(SP + 4u, LD32(R1 + 4u)); R1 = SP;']),
+    0x206780: ('pre', ['SP = SP + 8u;']),
+}

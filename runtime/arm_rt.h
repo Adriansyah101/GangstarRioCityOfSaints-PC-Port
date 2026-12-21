@@ -1,0 +1,401 @@
+#ifndef ARM_RT_H
+#define ARM_RT_H
+
+#include <emmintrin.h>
+#include <stdint.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+typedef int8_t s8;
+typedef int16_t s16;
+typedef int32_t s32;
+typedef int64_t s64;
+
+typedef struct CPU {
+    u32 r[16];
+    u32 n, z, c, v;
+    u32 q, ge;
+    u32 fpscr;
+    u32 resume_pc;
+    union {
+        u64 d[32];
+        u8 b[256];
+        u16 h[128];
+        u32 s[64];
+        float f[64];
+        double df[32];
+    } V;
+    void *rt;
+} CPU;
+
+typedef u16 __attribute__((aligned(1), may_alias)) ua16;
+typedef u32 __attribute__((aligned(1), may_alias)) ua32;
+typedef u64 __attribute__((aligned(1), may_alias)) ua64;
+
+#ifdef ARM_TEST_MEM
+u8 tm_ld8(u32 a);
+u16 tm_ld16(u32 a);
+u32 tm_ld32(u32 a);
+u64 tm_ld64(u32 a);
+void tm_st8(u32 a, u8 v);
+void tm_st16(u32 a, u16 v);
+void tm_st32(u32 a, u32 v);
+void tm_st64(u32 a, u64 v);
+int tm_cas8(u32 a, u8 old, u8 v);
+int tm_cas32(u32 a, u32 old, u32 v);
+#define LD8(a) tm_ld8(a)
+#define LD16(a) tm_ld16(a)
+#define LD32(a) tm_ld32(a)
+#define LD64(a) tm_ld64(a)
+#define ST8(a, x) tm_st8((a), (x))
+#define ST16(a, x) tm_st16((a), (x))
+#define ST32(a, x) tm_st32((a), (x))
+#define ST64(a, x) tm_st64((a), (x))
+#define CAS8(a, o, x) tm_cas8((a), (u8)(o), (u8)(x))
+#define CAS32(a, o, x) tm_cas32((a), (o), (x))
+#else
+#ifndef ARM_GPTR
+#define ARM_GPTR(a) ((u8 *)(uintptr_t)(u32)(a))
+#endif
+#define LD8(a) (*(u8 *)ARM_GPTR(a))
+#define LD16(a) (*(ua16 *)ARM_GPTR(a))
+#define LD32(a) (*(ua32 *)ARM_GPTR(a))
+#define LD64(a) (*(ua64 *)ARM_GPTR(a))
+#define ST8(a, x) (*(u8 *)ARM_GPTR(a) = (u8)(x))
+#define ST16(a, x) (*(ua16 *)ARM_GPTR(a) = (u16)(x))
+#define ST32(a, x) (*(ua32 *)ARM_GPTR(a) = (u32)(x))
+#define ST64(a, x) (*(ua64 *)ARM_GPTR(a) = (u64)(x))
+#define CAS8(a, o, x) __sync_bool_compare_and_swap((u8 *)ARM_GPTR(a), (u8)(o), (u8)(x))
+#define CAS32(a, o, x) __sync_bool_compare_and_swap((u32 *)ARM_GPTR(a), (u32)(o), (u32)(x))
+#endif
+
+#define LOCALS_IN()                                                          \
+    u32 R0 = c->r[0], R1 = c->r[1], R2 = c->r[2], R3 = c->r[3];             \
+    u32 R4 = c->r[4], R5 = c->r[5], R6 = c->r[6], R7 = c->r[7];             \
+    u32 R8 = c->r[8], R9 = c->r[9], R10 = c->r[10], R11 = c->r[11];         \
+    u32 R12 = c->r[12], SP = c->r[13], LR = c->r[14];                       \
+    u32 NF = 0, ZF = 0, CF = 0, VF = 0;                                      \
+    u32 EXA = 0xFFFFFFFFu, EXV = 0;                                          \
+    (void)EXA; (void)EXV;                                                    \
+    (void)R0; (void)R1; (void)R2; (void)R3; (void)R4; (void)R5; (void)R6;   \
+    (void)R7; (void)R8; (void)R9; (void)R10; (void)R11; (void)R12;          \
+    (void)LR; (void)NF; (void)ZF; (void)CF; (void)VF
+
+#define SYNC_ARGS_OUT() (c->r[0] = R0, c->r[1] = R1, c->r[2] = R2, c->r[3] = R3, c->r[13] = SP)
+#define SYNC_ARGS_IN() (R0 = c->r[0], R1 = c->r[1], R2 = c->r[2], R3 = c->r[3])
+#define SYNC_HI_OUT() (c->r[4] = R4, c->r[5] = R5, c->r[6] = R6, c->r[7] = R7,   \
+                       c->r[8] = R8, c->r[9] = R9, c->r[10] = R10, c->r[11] = R11, \
+                       c->r[12] = R12)
+#define SYNC_HI_IN() (R4 = c->r[4], R5 = c->r[5], R6 = c->r[6], R7 = c->r[7],    \
+                      R8 = c->r[8], R9 = c->r[9], R10 = c->r[10], R11 = c->r[11],  \
+                      R12 = c->r[12], SP = c->r[13])
+#define RELOAD_ALL() (SYNC_ARGS_IN(), SYNC_HI_IN(), LR = c->r[14],                 \
+                      NF = c->n, ZF = c->z, CF = c->c, VF = c->v)
+
+#ifdef ARM_FULL_SYNC
+#define CALL_PRE(ret) (SYNC_ARGS_OUT(), SYNC_HI_OUT(), c->r[14] = (ret))
+#define CALL_POST() (SYNC_ARGS_IN(), SYNC_HI_IN(), LR = c->r[14])
+#define RET_SYNC() (SYNC_ARGS_OUT(), SYNC_HI_OUT(), c->r[14] = LR)
+#else
+#define CALL_PRE(ret) (SYNC_ARGS_OUT(), c->r[14] = (ret))
+#define CALL_POST() SYNC_ARGS_IN()
+#define RET_SYNC() SYNC_ARGS_OUT()
+#endif
+
+void recomp_dispatch_indirect(CPU *c, u32 target);
+_Noreturn void recomp_jt_oob(CPU *c, u32 site, u32 idx);
+_Noreturn void recomp_dead_end(CPU *c, u32 site);
+void rt_trap(CPU *c, u32 site, int kind);
+void rt_svc(CPU *c, u32 site, u32 imm);
+enum { TRAP_UDF = 1, TRAP_FALLOFF, TRAP_NORETURN, TRAP_RESUME, TRAP_IJUMP, TRAP_ALIGN };
+
+#define TRAP(site, kind) rt_trap(c, (site), (kind))
+#ifndef LABEL_HOOK
+#define LABEL_HOOK() ((void)0)
+#endif
+#ifdef ARM_TEST_MEM
+#define CALL_IND(t) recomp_dispatch_indirect(c, (t))
+#else
+void recomp_dispatch_ic(CPU *c, u32 target, u64 *ic);
+#define CALL_IND(t) do {                                          \
+        static _Alignas(8) u64 ic_;                               \
+        u64 e_ = __atomic_load_n(&ic_, __ATOMIC_RELAXED);         \
+        u32 f_ = (u32)(e_ >> 32);                                 \
+        if ((u32)e_ == (u32)(t) && f_)                            \
+            ((void (*)(CPU *))(uintptr_t)f_)(c);                  \
+        else                                                      \
+            recomp_dispatch_ic(c, (t), &ic_);                     \
+    } while (0)
+#endif
+#define MEMBAR() __sync_synchronize()
+
+typedef struct RtFrame {
+    void *jb[5];
+    struct RtFrame *prev;
+    u32 guest_sp;
+    u32 fc;
+} RtFrame;
+void rt_frame_push(CPU *c, RtFrame *f);
+void rt_frame_pop(CPU *c, RtFrame *f);
+#define SJLJ_FRAME() RtFrame fr_; rt_frame_push(c, &fr_)
+#define SJLJ_SETJMP() __builtin_setjmp(fr_.jb)
+#define SJLJ_POP() rt_frame_pop(c, &fr_)
+
+void **rt_setjmp_prepare(CPU *c, u32 guest_buf, int sig);
+#define GUEST_SETJMP(sig) do {                                   \
+        void **jb_ = rt_setjmp_prepare(c, R0, (sig));            \
+        if (__builtin_setjmp(jb_)) { RELOAD_ALL(); }             \
+        else { R0 = 0; }                                         \
+    } while (0)
+
+#define SET_NZ(x) (NF = (u32)(x) >> 31, ZF = ((u32)(x) == 0))
+
+static inline u32 add_flags(u32 a, u32 b, u32 cin, u32 *n, u32 *z, u32 *cf, u32 *v)
+{
+    u64 t = (u64)a + b + cin;
+    u32 r = (u32)t;
+    *cf = (u32)(t >> 32);
+    *v = ((a ^ r) & (b ^ r)) >> 31;
+    *n = r >> 31;
+    *z = r == 0;
+    return r;
+}
+#define ADDS(d, a, b) ((d) = add_flags((a), (b), 0, &NF, &ZF, &CF, &VF))
+#define ADCS(d, a, b) ((d) = add_flags((a), (b), CF, &NF, &ZF, &CF, &VF))
+#define SUBS(d, a, b) ((d) = add_flags((a), ~(u32)(b), 1, &NF, &ZF, &CF, &VF))
+#define SBCS(d, a, b) ((d) = add_flags((a), ~(u32)(b), CF, &NF, &ZF, &CF, &VF))
+#define CMP(a, b) ((void)add_flags((a), ~(u32)(b), 1, &NF, &ZF, &CF, &VF))
+#define CMN(a, b) ((void)add_flags((a), (b), 0, &NF, &ZF, &CF, &VF))
+
+static inline u32 lsl_r(u32 x, u32 s) { s &= 0xFF; return s >= 32 ? 0 : x << s; }
+static inline u32 lsr_r(u32 x, u32 s) { s &= 0xFF; return s >= 32 ? 0 : x >> s; }
+static inline u32 asr_r(u32 x, u32 s) { s &= 0xFF; return (u32)((s32)x >> (s >= 32 ? 31 : s)); }
+static inline u32 ror_r(u32 x, u32 s) { s &= 31; return s ? (x >> s) | (x << (32 - s)) : x; }
+static inline u32 ror_i(u32 x, u32 s) { return s ? (x >> s) | (x << (32 - s)) : x; }
+
+static inline u32 lsl_rc(u32 x, u32 s, u32 *c)
+{
+    s &= 0xFF;
+    if (s == 0) return x;
+    if (s < 32) { *c = (x >> (32 - s)) & 1; return x << s; }
+    *c = s == 32 ? (x & 1) : 0;
+    return 0;
+}
+static inline u32 lsr_rc(u32 x, u32 s, u32 *c)
+{
+    s &= 0xFF;
+    if (s == 0) return x;
+    if (s < 32) { *c = (x >> (s - 1)) & 1; return x >> s; }
+    *c = s == 32 ? (x >> 31) : 0;
+    return 0;
+}
+static inline u32 asr_rc(u32 x, u32 s, u32 *c)
+{
+    s &= 0xFF;
+    if (s == 0) return x;
+    if (s < 32) { *c = (x >> (s - 1)) & 1; return (u32)((s32)x >> s); }
+    *c = x >> 31;
+    return (u32)((s32)x >> 31);
+}
+static inline u32 ror_rc(u32 x, u32 s, u32 *c)
+{
+    if ((s & 0xFF) == 0) return x;
+    s &= 31;
+    if (s == 0) { *c = x >> 31; return x; }
+    x = (x >> s) | (x << (32 - s));
+    *c = x >> 31;
+    return x;
+}
+
+static inline u32 smmul(u32 a, u32 b) { return (u32)(((s64)(s32)a * (s32)b) >> 32); }
+static inline u32 smmla(u32 a, u32 b, u32 acc)
+{
+    return (u32)((((s64)(s32)acc << 32) + (s64)(s32)a * (s32)b) >> 32);
+}
+static inline u32 smmls(u32 a, u32 b, u32 acc)
+{
+    return (u32)((((s64)(s32)acc << 32) - (s64)(s32)a * (s32)b) >> 32);
+}
+static inline u32 add_q(u32 a, u32 b, u32 *q)
+{
+    u32 r = a + b;
+    if (((a ^ r) & (b ^ r)) >> 31) *q = 1;
+    return r;
+}
+static inline u32 smlaw(u32 a, u32 b16, u32 acc, u32 *q)
+{
+    u32 p = (u32)(((s64)(s32)a * (s16)b16) >> 16);
+    return add_q(p, acc, q);
+}
+static inline u32 usat(s32 x, int bits, u32 *q)
+{
+    s32 hi = (s32)((1u << bits) - 1);
+    if (x < 0) { *q = 1; return 0; }
+    if (x > hi) { *q = 1; return (u32)hi; }
+    return (u32)x;
+}
+static inline u32 ssat(s32 x, int bits, u32 *q)
+{
+    s32 hi = (s32)((1u << (bits - 1)) - 1), lo = -hi - 1;
+    if (x < lo) { *q = 1; return (u32)lo; }
+    if (x > hi) { *q = 1; return (u32)hi; }
+    return (u32)x;
+}
+static inline u32 rev32(u32 x) { return __builtin_bswap32(x); }
+static inline u32 rev16(u32 x) { return ((x & 0x00FF00FFu) << 8) | ((x >> 8) & 0x00FF00FFu); }
+static inline u32 revsh(u32 x) { return (u32)(s32)(s16)(((x & 0xFF) << 8) | ((x >> 8) & 0xFF)); }
+static inline u32 clz32(u32 x) { return x ? (u32)__builtin_clz(x) : 32; }
+
+static inline u32 f2bits(float x) { u32 b; memcpy(&b, &x, 4); return b; }
+static inline float bits2f(u32 b) { float x; memcpy(&x, &b, 4); return x; }
+static inline u64 d2bits(double x) { u64 b; memcpy(&b, &x, 8); return b; }
+static inline double bits2d(u64 b) { double x; memcpy(&x, &b, 8); return x; }
+
+#ifdef ARM_RT_INLINE
+#define ARM_COLD static inline
+#else
+#define ARM_COLD
+u32 cvt_f2s(double x);
+u32 cvt_f2u(double x);
+float nanfix_f_slow(float r, float a, float b, float x);
+double nanfix_d_slow(double r, double a, double b, double x);
+#endif
+#if defined(ARM_RT_INLINE) || defined(ARM_RT_DEFINE)
+ARM_COLD u32 cvt_f2s(double x)
+{
+    if (x != x) return 0;
+    if (x >= 2147483648.0) return 0x7FFFFFFFu;
+    if (x <= -2147483649.0) return 0x80000000u;
+    return (u32)(s32)x;
+}
+ARM_COLD u32 cvt_f2u(double x)
+{
+    if (x != x) return 0;
+    if (x >= 4294967296.0) return 0xFFFFFFFFu;
+    if (x <= -1.0) return 0;
+    return (u32)(u64)x;
+}
+ARM_COLD float nanfix_f_slow(float r, float a, float b, float x)
+{
+    return a == a && b == b && x == x ? bits2f(0x7FC00000u) : r;
+}
+ARM_COLD double nanfix_d_slow(double r, double a, double b, double x)
+{
+    return a == a && b == b && x == x ? bits2d(0x7FF8000000000000ull) : r;
+}
+#endif
+
+static inline float nanfix_f(float r, float a, float b, float x)
+{
+    return __builtin_expect(r != r, 0) ? nanfix_f_slow(r, a, b, x) : r;
+}
+static inline double nanfix_d(double r, double a, double b, double x)
+{
+    return __builtin_expect(r != r, 0) ? nanfix_d_slow(r, a, b, x) : r;
+}
+static inline void vfp_cmp(CPU *c, double a, double b)
+{
+    u32 f = a < b ? 0x8u : a == b ? 0x6u : a > b ? 0x2u : 0x3u;
+    c->fpscr = (c->fpscr & 0x0FFFFFFFu) | (f << 28);
+}
+#define VMRS_NZCV() (NF = c->fpscr >> 31, ZF = (c->fpscr >> 30) & 1, \
+                     CF = (c->fpscr >> 29) & 1, VF = (c->fpscr >> 28) & 1)
+
+static inline double imp_quiet(double r) { return r != r ? bits2d(d2bits(r) | 0x0008000000000000ull) : r; }
+static inline double imp_fmax_d(double a, double b) { return imp_quiet((__builtin_isgreaterequal(a, b) || b != b) ? a : b); }
+static inline double imp_fmin_d(double a, double b) { return imp_quiet((__builtin_islessequal(a, b) || b != b) ? a : b); }
+#define IMP_DD_D(name, op)                                                                                   \
+    static inline void name(CPU *c)                                                                          \
+    {                                                                                                        \
+        u64 r_ = d2bits(op(bits2d((u64)c->r[0] | (u64)c->r[1] << 32), bits2d((u64)c->r[2] | (u64)c->r[3] << 32))); \
+        c->r[0] = (u32)r_;                                                                                   \
+        c->r[1] = (u32)(r_ >> 32);                                                                           \
+    }
+IMP_DD_D(imp_fmax, imp_fmax_d)
+IMP_DD_D(imp_fmin, imp_fmin_d)
+
+static inline u64 neon_shl_u(u64 a, u32 b, int e)
+{
+    s32 s = (s8)b;
+    if (s >= e || s <= -e) return 0;
+    return s >= 0 ? a << s : a >> -s;
+}
+static inline u64 neon_shl_s(s64 a, u32 b, int e)
+{
+    s32 s = (s8)b;
+    if (s >= e) return 0;
+    if (s <= -e) return (u64)(a >> 63);
+    return s >= 0 ? (u64)a << s : (u64)(a >> -s);
+}
+
+static inline float ftz(float x)
+{
+    u32 b = f2bits(x);
+    if ((b & 0x7F800000u) == 0 && (b & 0x007FFFFFu)) return bits2f(b & 0x80000000u);
+    return x;
+}
+static inline float dnan(float x)
+{
+    return x != x ? bits2f(0x7FC00000u) : x;
+}
+static inline float neon_f(float r) { return dnan(ftz(r)); }
+static inline __m128i neon_ftz4(__m128i b)
+{
+    __m128i den = _mm_cmpeq_epi32(_mm_and_si128(b, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
+    return _mm_andnot_si128(_mm_and_si128(den, _mm_set1_epi32(0x007FFFFF)), b);
+}
+static inline __m128i neon_out4(__m128 r)
+{
+    __m128i b = neon_ftz4(_mm_castps_si128(r)), nan = _mm_castps_si128(_mm_cmpunord_ps(r, r));
+    return _mm_or_si128(_mm_andnot_si128(nan, b), _mm_and_si128(nan, _mm_set1_epi32(0x7FC00000)));
+}
+static inline __m128 neon_op4(char op, __m128 x, __m128 y)
+{
+    return op == '+' ? _mm_add_ps(x, y) : op == '-' ? _mm_sub_ps(x, y) : _mm_mul_ps(x, y);
+}
+static inline void neon_f32x2(CPU *restrict c, char op, int d, int a, int b)
+{
+    __m128 x = _mm_castsi128_ps(neon_ftz4(_mm_loadl_epi64((const __m128i *)&c->V.s[a])));
+    __m128 y = _mm_castsi128_ps(neon_ftz4(_mm_loadl_epi64((const __m128i *)&c->V.s[b])));
+    _mm_storel_epi64((__m128i *)&c->V.s[d], neon_out4(neon_op4(op, x, y)));
+}
+static inline void neon_f32x4(CPU *restrict c, char op, int d, int a, int b)
+{
+    __m128 x = _mm_castsi128_ps(neon_ftz4(_mm_loadu_si128((const __m128i *)&c->V.s[a])));
+    __m128 y = _mm_castsi128_ps(neon_ftz4(_mm_loadu_si128((const __m128i *)&c->V.s[b])));
+    _mm_storeu_si128((__m128i *)&c->V.s[d], neon_out4(neon_op4(op, x, y)));
+}
+static inline float fmax_neon(float a, float b)
+{
+    a = ftz(a); b = ftz(b);
+    if (a != a || b != b) return bits2f(0x7FC00000u);
+    if (a == 0 && b == 0) return bits2f(f2bits(a) & f2bits(b));
+    return a > b ? a : b;
+}
+static inline float fmin_neon(float a, float b)
+{
+    a = ftz(a); b = ftz(b);
+    if (a != a || b != b) return bits2f(0x7FC00000u);
+    if (a == 0 && b == 0) return bits2f(f2bits(a) | f2bits(b));
+    return a < b ? a : b;
+}
+
+#define C_EQ (ZF)
+#define C_NE (!ZF)
+#define C_HS (CF)
+#define C_LO (!CF)
+#define C_MI (NF)
+#define C_PL (!NF)
+#define C_VS (VF)
+#define C_VC (!VF)
+#define C_HI (CF && !ZF)
+#define C_LS (!CF || ZF)
+#define C_GE (NF == VF)
+#define C_LT (NF != VF)
+#define C_GT (!ZF && NF == VF)
+#define C_LE (ZF || NF != VF)
+
+#endif

@@ -1,0 +1,1431 @@
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "compat.h"
+
+#include "game_hooks.h"
+#include "ui.h"
+#include "window.h"
+
+
+SDL_Window *ui_window;
+float ui_screen_h = 1024.0f, ui_scale = 1.0f;
+
+static DWORD main_tid;
+int ui_is_main_thread(void) { return GetCurrentThreadId() == main_tid; }
+
+static u32 cls(const char *name) { return ns_class(name); }
+static id singleton(id *slot, const char *name, u32 bytes)
+{
+    if (!*slot)
+        *slot = ns_alloc(cls(name), bytes);
+    return *slot;
+}
+static void call_block(u32 block, int n, u32 a)
+{
+    if (!block)
+        return;
+    u32 args[2] = {block, a};
+    rt_guest_call(rt_cpu(), rd32(block + 12), n + 1, args);
+}
+static void put_rect(u32 at, RtRect r) { memcpy(GP(at), &r, sizeof r); }
+static void put_point(u32 at, RtPoint p) { memcpy(GP(at), &p, sizeof p); }
+static void put_size(u32 at, RtSize s) { memcpy(GP(at), &s, sizeof s); }
+static RtRect arg_rect(CPU *c, int i) { return (RtRect){arg_f(c, i), arg_f(c, i + 1), arg_f(c, i + 2), arg_f(c, i + 3)}; }
+static RtPoint arg_point(CPU *c, int i) { return (RtPoint){arg_f(c, i), arg_f(c, i + 1)}; }
+
+static const RtAffine IDENT = {1, 0, 0, 1, 0, 0};
+static RtAffine aff_mul(RtAffine a, RtAffine b)
+{
+    return (RtAffine){a.a * b.a + a.b * b.c, a.a * b.b + a.b * b.d, a.c * b.a + a.d * b.c, a.c * b.b + a.d * b.d,
+                      a.tx * b.a + a.ty * b.c + b.tx, a.tx * b.b + a.ty * b.d + b.ty};
+}
+static RtAffine aff_inv(RtAffine m)
+{
+    float det = m.a * m.d - m.b * m.c;
+    if (det == 0)
+        return IDENT;
+    RtAffine r = {m.d / det, -m.b / det, -m.c / det, m.a / det, 0, 0};
+    r.tx = -(m.tx * r.a + m.ty * r.c);
+    r.ty = -(m.tx * r.b + m.ty * r.d);
+    return r;
+}
+static RtPoint aff_apply(RtAffine m, RtPoint p) { return (RtPoint){m.a * p.x + m.c * p.y + m.tx, m.b * p.x + m.d * p.y + m.ty}; }
+static RtRect aff_rect(RtAffine m, RtRect r)
+{
+    RtPoint q[4] = {aff_apply(m, (RtPoint){r.x, r.y}), aff_apply(m, (RtPoint){r.x + r.w, r.y}),
+                    aff_apply(m, (RtPoint){r.x, r.y + r.h}), aff_apply(m, (RtPoint){r.x + r.w, r.y + r.h})};
+    float x0 = q[0].x, x1 = q[0].x, y0 = q[0].y, y1 = q[0].y;
+    for (int i = 1; i < 4; i++) {
+        x0 = fminf(x0, q[i].x), x1 = fmaxf(x1, q[i].x);
+        y0 = fminf(y0, q[i].y), y1 = fmaxf(y1, q[i].y);
+    }
+    return (RtRect){x0, y0, x1 - x0, y1 - y0};
+}
+
+typedef struct {
+    u32 isa;
+    u32 layer;
+    u32 superview, window;
+    u32 subviews;
+    u32 controller;
+    u32 bg;
+    u32 tag, autoresize, content_mode, gestures;
+    RtRect bounds;
+    RtPoint center;
+    RtAffine transform;
+    float alpha, scale;
+    u8 hidden, interaction, multitouch, clips, opaque, exclusive, is_window, pad;
+} View;
+typedef struct { View v; u32 root; float level; u32 key; } Window;
+#define VW(o) ((View *)GP(o))
+#define WN(o) ((Window *)GP(o))
+
+typedef struct { u32 isa, view, presented, presenting, parent, title, orientation, nib; } Controller;
+#define VC(o) ((Controller *)GP(o))
+
+typedef struct { u32 isa, delegate, view; RtRect bounds; RtPoint position, anchor; float scale, opacity;
+                 u32 props, sublayers; u8 opaque, hidden, pad[2]; } Layer;
+#define LY(o) ((Layer *)GP(o))
+
+typedef struct { u32 isa, delegate, windows, key_window, idle_off, bar_hidden, bar_orientation, badge, state; } App;
+#define AP(o) ((App *)GP(o))
+
+typedef struct { u32 isa, pad; double t; u32 phase, taps; RtPoint loc, prev; u32 view, window, finger; } Touch;
+#define TC(o) ((Touch *)GP(o))
+typedef struct { u32 isa, touches; double t; } Event;
+
+typedef struct { u32 isa; float r, g, b, a; } Color;
+typedef struct { u32 isa; float size; u32 name; } Font;
+
+static id app_obj, screen_obj, device_obj, accel_obj;
+static u32 cls_view, cls_layer, cls_app;
+
+static RtAffine to_super(id v)
+{
+    View *x = VW(v);
+    RtAffine m = {1, 0, 0, 1, -(x->bounds.x + x->bounds.w / 2), -(x->bounds.y + x->bounds.h / 2)};
+    m = aff_mul(m, x->transform);
+    m.tx += x->center.x;
+    m.ty += x->center.y;
+    return m;
+}
+static RtAffine to_screen(id v)
+{
+    RtAffine m = IDENT;
+    for (; v; v = VW(v)->superview)
+        m = aff_mul(m, to_super(v));
+    return m;
+}
+void ui_view_to_screen(id view, RtAffine *m) { *m = to_screen(view); }
+
+static RtRect view_frame(id v)
+{
+    View *x = VW(v);
+    RtRect b = {0, 0, x->bounds.w, x->bounds.h};
+    RtAffine m = {1, 0, 0, 1, -b.w / 2, -b.h / 2};
+    m = aff_mul(m, x->transform);
+    m.tx += x->center.x;
+    m.ty += x->center.y;
+    return aff_rect(m, b);
+}
+static void view_set_frame(id v, RtRect f)
+{
+    View *x = VW(v);
+    RtAffine t = x->transform;
+    float w = f.w, h = f.h;
+    if (fabsf(t.a) < 0.5f && fabsf(t.b) > 0.5f) {
+        w = f.h;
+        h = f.w;
+    }
+    x->bounds.w = w;
+    x->bounds.h = h;
+    x->center = (RtPoint){f.x + f.w / 2, f.y + f.h / 2};
+}
+static RtPoint convert(RtPoint p, id from, id to)
+{
+    RtAffine m = from ? to_screen(from) : IDENT;
+    if (to)
+        m = aff_mul(m, aff_inv(to_screen(to)));
+    return aff_apply(m, p);
+}
+static RtRect convert_rect(RtRect r, id from, id to)
+{
+    RtAffine m = from ? to_screen(from) : IDENT;
+    if (to)
+        m = aff_mul(m, aff_inv(to_screen(to)));
+    return aff_rect(m, r);
+}
+
+static id view_window(id v)
+{
+    for (; v; v = VW(v)->superview)
+        if (VW(v)->is_window)
+            return v;
+    return 0;
+}
+
+static void r_next(CPU *c) { ret_i(c, 0); }
+static void r_yes(CPU *c) { ret_i(c, 1); }
+static void r_no(CPU *c) { ret_i(c, 0); }
+static void r_nop(CPU *c) { (void)c; }
+static void r_forward(CPU *c)
+{
+    u32 self = SELF, sel = c->r[1], a = ARG(0), b = ARG(1);
+    id next = msg0(self, "nextResponder");
+    if (next)
+        msg2(next, sel_name(sel), a, b);
+}
+
+static void ly_init(CPU *c)
+{
+    Layer *l = LY(SELF);
+    l->opacity = 1;
+    l->scale = 1;
+    l->anchor = (RtPoint){0.5f, 0.5f};
+}
+static void ly_layer(CPU *c) { ret_i(c, objc_autorelease(msg0(ns_alloc(SELF, sizeof(Layer)), "init"))); }
+id ui_layer_view(id layer) { return layer ? LY(layer)->view : 0; }
+void ui_layer_size(id layer, float *w, float *h, float *scale)
+{
+    Layer *l = LY(layer);
+    if (l->view) {
+        *w = VW(l->view)->bounds.w;
+        *h = VW(l->view)->bounds.h;
+        *scale = VW(l->view)->scale > 0 ? VW(l->view)->scale : 1;
+    } else {
+        *w = l->bounds.w;
+        *h = l->bounds.h;
+        *scale = l->scale > 0 ? l->scale : 1;
+    }
+}
+static void ly_bounds(CPU *c)
+{
+    Layer *l = LY(ST_SELF);
+    put_rect(ST_RET, l->view ? VW(l->view)->bounds : l->bounds);
+}
+static void ly_setBounds(CPU *c)
+{
+    Layer *l = LY(SELF);
+    if (l->view)
+        VW(l->view)->bounds = arg_rect(c, 2);
+    else
+        l->bounds = arg_rect(c, 2);
+}
+static void ly_frame(CPU *c)
+{
+    Layer *l = LY(ST_SELF);
+    put_rect(ST_RET, l->view ? view_frame(l->view) : (RtRect){l->position.x - l->bounds.w * l->anchor.x,
+                                                               l->position.y - l->bounds.h * l->anchor.y, l->bounds.w,
+                                                               l->bounds.h});
+}
+static void ly_setFrame(CPU *c)
+{
+    Layer *l = LY(SELF);
+    RtRect f = arg_rect(c, 2);
+    if (l->view) {
+        view_set_frame(l->view, f);
+        return;
+    }
+    l->bounds = (RtRect){0, 0, f.w, f.h};
+    l->position = (RtPoint){f.x + f.w * l->anchor.x, f.y + f.h * l->anchor.y};
+}
+static void ly_position(CPU *c)
+{
+    Layer *l = LY(ST_SELF);
+    put_point(ST_RET, l->view ? VW(l->view)->center : l->position);
+}
+static void ly_setPosition(CPU *c)
+{
+    Layer *l = LY(SELF);
+    if (l->view)
+        VW(l->view)->center = arg_point(c, 2);
+    else
+        l->position = arg_point(c, 2);
+}
+static void ly_setOpaque(CPU *c) { LY(SELF)->opaque = (u8)ARG(0); }
+static void ly_isOpaque(CPU *c) { ret_i(c, LY(SELF)->opaque); }
+static void ly_setHidden(CPU *c) { LY(SELF)->hidden = (u8)ARG(0); }
+static void ly_setOpacity(CPU *c) { LY(SELF)->opacity = ARGF(0); }
+static void ly_opacity(CPU *c) { ret_f(c, LY(SELF)->opacity); }
+static void ly_setScale(CPU *c) { LY(SELF)->scale = ARGF(0); if (LY(SELF)->view) VW(LY(SELF)->view)->scale = ARGF(0); }
+static void ly_scale(CPU *c) { ret_f(c, LY(SELF)->view ? VW(LY(SELF)->view)->scale : LY(SELF)->scale); }
+static void ly_setProps(CPU *c)
+{
+    Layer *l = LY(SELF);
+    id old = l->props;
+    l->props = objc_retain(msg0(ARG(0), "copy"));
+    objc_release(old);
+    rt_log("[ui] drawable properties %s\n", ns_describe(l->props));
+}
+static void ly_props(CPU *c) { ret_i(c, LY(SELF)->props); }
+static void ly_delegate(CPU *c) { ret_i(c, LY(SELF)->delegate); }
+static void ly_setDelegate(CPU *c) { LY(SELF)->delegate = ARG(0); }
+static void ly_sublayers(CPU *c) { ret_i(c, LY(SELF)->sublayers); }
+static void ly_addSublayer(CPU *c)
+{
+    Layer *l = LY(SELF);
+    if (!l->sublayers)
+        l->sublayers = ns_array_new(NULL, 0);
+    ns_array_add(l->sublayers, ARG(0));
+}
+static void ly_dealloc(CPU *c)
+{
+    objc_release(LY(SELF)->props);
+    objc_release(LY(SELF)->sublayers);
+    objc_free_instance(SELF);
+}
+static void ly_anchor(CPU *c) { put_point(ST_RET, LY(ST_SELF)->anchor); }
+static void ly_setAnchor(CPU *c) { LY(SELF)->anchor = arg_point(c, 2); }
+static void ly_transform3d(CPU *c)
+{
+    float m[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    memcpy(GP(ST_RET), m, sizeof m);
+}
+
+static void view_setup(id v, RtRect frame)
+{
+    View *x = VW(v);
+    x->transform = IDENT;
+    x->alpha = 1;
+    x->scale = 1;
+    x->interaction = 1;
+    x->opaque = 1;
+    x->bounds = (RtRect){0, 0, frame.w, frame.h};
+    x->center = (RtPoint){frame.x + frame.w / 2, frame.y + frame.h / 2};
+    u32 lc = msg0(rd32(v), "layerClass");
+    if (!lc)
+        lc = cls_layer;
+    id l = msg0(ns_alloc(lc, sizeof(Layer)), "init");
+    LY(l)->delegate = v;
+    LY(l)->view = v;
+    x->layer = l;
+}
+static void v_layerClass(CPU *c) { ret_i(c, cls_layer); }
+static void v_init(CPU *c)
+{
+    u32 w[4] = {0, 0, 0, 0};
+    ret_i(c, objc_msg(SELF, "initWithFrame:", 4, w));
+}
+static void v_initWithFrame(CPU *c)
+{
+    id v = SELF;
+    view_setup(v, arg_rect(c, 2));
+    ret_i(c, v);
+}
+static void v_initWithCoder(CPU *c)
+{
+    view_setup(SELF, (RtRect){0, 0, UI_SCREEN_W, UI_SCREEN_H});
+    ret_i(c, SELF);
+}
+static void remove_from_super(id v)
+{
+    View *x = VW(v);
+    id s = x->superview;
+    if (!s)
+        return;
+    id subs = VW(s)->subviews;
+    objc_retain(v);
+    x->superview = 0;
+    x->window = 0;
+    if (subs)
+        msg1(subs, "removeObjectIdenticalTo:", v);
+    objc_release(v);
+}
+static void v_dealloc(CPU *c)
+{
+    id v = SELF;
+    View *x = VW(v);
+    if (x->subviews) {
+        for (u32 i = 0, n = ns_array_count(x->subviews); i < n; i++) {
+            id s = ns_array_at(x->subviews, i);
+            VW(s)->superview = 0;
+            VW(s)->window = 0;
+        }
+        objc_release(x->subviews);
+    }
+    if (x->layer) {
+        LY(x->layer)->view = 0;
+        LY(x->layer)->delegate = 0;
+        objc_release(x->layer);
+    }
+    objc_release(x->bg);
+    objc_release(x->gestures);
+    objc_free_instance(v);
+}
+static void v_frame(CPU *c) { put_rect(ST_RET, view_frame(ST_SELF)); }
+
+typedef struct { View v; u32 image; } ImageView;
+#define IV(o) ((ImageView *)GP(o))
+static void iv_initWithImage(CPU *c)
+{
+    id img = ARG(0), cg = img ? msg0(img, "CGImage") : 0;
+    view_setup(SELF, (RtRect){0, 0, (float)h_CGImageGetWidth(cg), (float)h_CGImageGetHeight(cg)});
+    IV(SELF)->image = objc_retain(img);
+    ret_i(c, SELF);
+}
+static void iv_image(CPU *c) { ret_i(c, IV(SELF)->image); }
+static void iv_setImage(CPU *c)
+{
+    id old = IV(SELF)->image;
+    IV(SELF)->image = objc_retain(ARG(0));
+    objc_release(old);
+}
+static void iv_dealloc(CPU *c)
+{
+    objc_release(IV(SELF)->image);
+    IV(SELF)->image = 0;
+    v_dealloc(c);
+}
+static void v_setFrame(CPU *c) { view_set_frame(SELF, arg_rect(c, 2)); }
+static void v_bounds(CPU *c) { put_rect(ST_RET, VW(ST_SELF)->bounds); }
+static void v_setBounds(CPU *c) { VW(SELF)->bounds = arg_rect(c, 2); }
+static void v_center(CPU *c) { put_point(ST_RET, VW(ST_SELF)->center); }
+static void v_setCenter(CPU *c) { VW(SELF)->center = arg_point(c, 2); }
+static void v_transform(CPU *c) { memcpy(GP(ST_RET), &VW(ST_SELF)->transform, sizeof(RtAffine)); }
+static void v_setTransform(CPU *c)
+{
+    RtAffine t = {ARGF(0), ARGF(1), ARGF(2), ARGF(3), ARGF(4), ARGF(5)};
+    VW(SELF)->transform = t;
+    rt_log("[ui] -[%s setTransform:] %.3f %.3f %.3f %.3f %.1f %.1f\n", objc_class_name(rd32(SELF)), t.a, t.b, t.c, t.d,
+           t.tx, t.ty);
+}
+static void v_layer(CPU *c) { ret_i(c, VW(SELF)->layer); }
+static void v_superview(CPU *c) { ret_i(c, VW(SELF)->superview); }
+static void v_window(CPU *c) { ret_i(c, view_window(SELF)); }
+static void v_subviews(CPU *c)
+{
+    id s = VW(SELF)->subviews;
+    ret_i(c, s ? objc_autorelease(msg0(s, "copy")) : objc_autorelease(ns_array_new(NULL, 0)));
+}
+static void v_nextResponder(CPU *c)
+{
+    View *x = VW(SELF);
+    ret_i(c, x->controller ? x->controller : x->superview ? x->superview : x->is_window ? app_obj : 0);
+}
+static void insert_sub(id v, id sub, int at)
+{
+    if (!sub || sub == v)
+        return;
+    objc_retain(sub);
+    if (VW(sub)->superview)
+        remove_from_super(sub);
+    msg1(sub, "willMoveToSuperview:", v);
+    View *x = VW(v);
+    if (!x->subviews)
+        x->subviews = ns_array_new(NULL, 0);
+    u32 n = ns_array_count(x->subviews);
+    if (at < 0 || (u32)at > n)
+        at = (int)n;
+    msg2(x->subviews, "insertObject:atIndex:", sub, (u32)at);
+    VW(sub)->superview = v;
+    msg1(v, "didAddSubview:", sub);
+    msg0(sub, "didMoveToSuperview");
+    if (view_window(v))
+        msg0(sub, "didMoveToWindow");
+    objc_release(sub);
+}
+static void v_addSubview(CPU *c) { insert_sub(SELF, ARG(0), -1); }
+static void v_insertAt(CPU *c) { insert_sub(SELF, ARG(0), (int)ARG(1)); }
+static int index_of(id v, id sub)
+{
+    id s = VW(v)->subviews;
+    for (u32 i = 0, n = s ? ns_array_count(s) : 0; i < n; i++)
+        if (ns_array_at(s, i) == sub)
+            return (int)i;
+    return -1;
+}
+static void v_insertAbove(CPU *c)
+{
+    int i = index_of(SELF, ARG(1));
+    insert_sub(SELF, ARG(0), i < 0 ? -1 : i + 1);
+}
+static void v_insertBelow(CPU *c)
+{
+    int i = index_of(SELF, ARG(1));
+    insert_sub(SELF, ARG(0), i < 0 ? 0 : i);
+}
+static void v_removeFromSuperview(CPU *c) { remove_from_super(SELF); }
+static void v_bringToFront(CPU *c)
+{
+    id sub = ARG(0);
+    if (index_of(SELF, sub) >= 0) {
+        objc_retain(sub);
+        msg1(VW(SELF)->subviews, "removeObjectIdenticalTo:", sub);
+        ns_array_add(VW(SELF)->subviews, sub);
+        objc_release(sub);
+    }
+}
+static void v_sendToBack(CPU *c)
+{
+    id sub = ARG(0);
+    if (index_of(SELF, sub) >= 0) {
+        objc_retain(sub);
+        msg1(VW(SELF)->subviews, "removeObjectIdenticalTo:", sub);
+        msg2(VW(SELF)->subviews, "insertObject:atIndex:", sub, 0);
+        objc_release(sub);
+    }
+}
+static void v_isDescendant(CPU *c)
+{
+    id v = SELF;
+    for (; v && v != ARG(0); v = VW(v)->superview)
+        ;
+    ret_i(c, v != 0);
+}
+static id with_tag(id v, u32 tag)
+{
+    if (VW(v)->tag == tag)
+        return v;
+    id s = VW(v)->subviews;
+    for (u32 i = 0, n = s ? ns_array_count(s) : 0; i < n; i++) {
+        id r = with_tag(ns_array_at(s, i), tag);
+        if (r)
+            return r;
+    }
+    return 0;
+}
+static void v_viewWithTag(CPU *c) { ret_i(c, with_tag(SELF, ARG(0))); }
+static void v_setHidden(CPU *c) { VW(SELF)->hidden = (u8)ARG(0); }
+static void v_isHidden(CPU *c) { ret_i(c, VW(SELF)->hidden); }
+static void v_setAlpha(CPU *c) { VW(SELF)->alpha = ARGF(0); }
+static void v_alpha(CPU *c) { ret_f(c, VW(SELF)->alpha); }
+static void v_setTag(CPU *c) { VW(SELF)->tag = ARG(0); }
+static void v_tag(CPU *c) { ret_i(c, VW(SELF)->tag); }
+static void v_setInteraction(CPU *c) { VW(SELF)->interaction = (u8)ARG(0); }
+static void v_interaction(CPU *c) { ret_i(c, VW(SELF)->interaction); }
+static void v_setMultitouch(CPU *c) { VW(SELF)->multitouch = (u8)ARG(0); }
+static void v_multitouch(CPU *c) { ret_i(c, VW(SELF)->multitouch); }
+static void v_setExclusive(CPU *c) { VW(SELF)->exclusive = (u8)ARG(0); }
+static void v_setClips(CPU *c) { VW(SELF)->clips = (u8)ARG(0); }
+static void v_clips(CPU *c) { ret_i(c, VW(SELF)->clips); }
+static void v_setOpaque(CPU *c) { VW(SELF)->opaque = (u8)ARG(0); }
+static void v_isOpaque(CPU *c) { ret_i(c, VW(SELF)->opaque); }
+static void v_setBg(CPU *c)
+{
+    id old = VW(SELF)->bg;
+    VW(SELF)->bg = objc_retain(ARG(0));
+    objc_release(old);
+}
+static void v_bg(CPU *c) { ret_i(c, VW(SELF)->bg); }
+static void v_setAutoresize(CPU *c) { VW(SELF)->autoresize = ARG(0); }
+static void v_autoresize(CPU *c) { ret_i(c, VW(SELF)->autoresize); }
+static void v_setContentMode(CPU *c) { VW(SELF)->content_mode = ARG(0); }
+static void v_contentMode(CPU *c) { ret_i(c, VW(SELF)->content_mode); }
+static void v_setScale(CPU *c)
+{
+    VW(SELF)->scale = ARGF(0);
+    rt_log("[ui] -[%s setContentScaleFactor:%.2f]\n", objc_class_name(rd32(SELF)), ARGF(0));
+}
+static void v_scale(CPU *c) { ret_f(c, VW(SELF)->scale); }
+static void v_sizeThatFits(CPU *c) { put_size(ST_RET, (RtSize){VW(ST_SELF)->bounds.w, VW(ST_SELF)->bounds.h}); }
+static void v_convertPointTo(CPU *c)
+{
+    RtPoint p = {bits2f(ST_ARG(0)), bits2f(ST_ARG(1))};
+    put_point(ST_RET, convert(p, ST_SELF, ST_ARG(2)));
+}
+static void v_convertPointFrom(CPU *c)
+{
+    RtPoint p = {bits2f(ST_ARG(0)), bits2f(ST_ARG(1))};
+    put_point(ST_RET, convert(p, ST_ARG(2), ST_SELF));
+}
+static void v_convertRectTo(CPU *c)
+{
+    RtRect r = {bits2f(ST_ARG(0)), bits2f(ST_ARG(1)), bits2f(ST_ARG(2)), bits2f(ST_ARG(3))};
+    put_rect(ST_RET, convert_rect(r, ST_SELF, ST_ARG(4)));
+}
+static void v_convertRectFrom(CPU *c)
+{
+    RtRect r = {bits2f(ST_ARG(0)), bits2f(ST_ARG(1)), bits2f(ST_ARG(2)), bits2f(ST_ARG(3))};
+    put_rect(ST_RET, convert_rect(r, ST_ARG(4), ST_SELF));
+}
+static int point_inside(id v, RtPoint p)
+{
+    RtRect b = VW(v)->bounds;
+    return p.x >= b.x && p.y >= b.y && p.x < b.x + b.w && p.y < b.y + b.h;
+}
+static void v_pointInside(CPU *c) { ret_i(c, point_inside(SELF, arg_point(c, 2))); }
+static id hit_test(id v, RtPoint p)
+{
+    View *x = VW(v);
+    if (x->hidden || !x->interaction || x->alpha < 0.01f)
+        return 0;
+    int inside = point_inside(v, p);
+    if (!inside && x->clips)
+        return 0;
+    id s = x->subviews;
+    for (u32 n = s ? ns_array_count(s) : 0; n-- > 0;) {
+        id sub = ns_array_at(s, n);
+        RtPoint q = aff_apply(aff_inv(to_super(sub)), p);
+        id r = hit_test(sub, q);
+        if (r)
+            return r;
+    }
+    return inside ? v : 0;
+}
+static void v_hitTest(CPU *c) { ret_i(c, hit_test(SELF, arg_point(c, 2))); }
+static void v_addGesture(CPU *c)
+{
+    if (!VW(SELF)->gestures)
+        VW(SELF)->gestures = ns_array_new(NULL, 0);
+    ns_array_add(VW(SELF)->gestures, ARG(0));
+}
+static void v_gestures(CPU *c) { ret_i(c, VW(SELF)->gestures); }
+
+static u32 anim_delegate, anim_stop;
+static void va_begin(CPU *c) { anim_delegate = anim_stop = 0; (void)c; }
+static void va_setDelegate(CPU *c) { anim_delegate = ARG(0); }
+static void va_setStop(CPU *c) { anim_stop = ARG(0); }
+static void va_commit(CPU *c)
+{
+    (void)c;
+    u32 d = anim_delegate, s = anim_stop;
+    anim_delegate = anim_stop = 0;
+    if (d && s) {
+        u32 a[3] = {0, ns_num_bool(1), 0};
+        objc_msg(d, sel_name(s), 3, a);
+    }
+}
+static void va_animate(CPU *c) { call_block(arg_word(c, 4), 0, 0); }
+static void va_animateCompletion(CPU *c)
+{
+    call_block(arg_word(c, 4), 0, 0);
+    call_block(arg_word(c, 5), 1, 1);
+}
+static void va_animateDelay(CPU *c)
+{
+    call_block(arg_word(c, 7), 0, 0);
+    call_block(arg_word(c, 8), 1, 1);
+}
+
+static void w_initWithFrame(CPU *c)
+{
+    id w = SELF;
+    view_setup(w, arg_rect(c, 2));
+    VW(w)->is_window = 1;
+    ret_i(c, w);
+}
+static void app_add_window(id w)
+{
+    App *a = AP(app_obj);
+    if (!a->windows)
+        a->windows = ns_array_new(NULL, 0);
+    for (u32 i = 0, n = ns_array_count(a->windows); i < n; i++)
+        if (ns_array_at(a->windows, i) == w)
+            return;
+    ns_array_add(a->windows, w);
+}
+static void w_makeKeyAndVisible(CPU *c)
+{
+    id w = SELF;
+    app_add_window(w);
+    AP(app_obj)->key_window = w;
+    VW(w)->hidden = 0;
+    rt_log("[ui] window %s %gx%g made key and visible\n", objc_class_name(rd32(w)), VW(w)->bounds.w, VW(w)->bounds.h);
+}
+static void w_makeKey(CPU *c)
+{
+    app_add_window(SELF);
+    AP(app_obj)->key_window = SELF;
+}
+static void w_isKey(CPU *c) { ret_i(c, AP(app_obj)->key_window == SELF); }
+static void w_root(CPU *c) { ret_i(c, WN(SELF)->root); }
+static void w_setRoot(CPU *c)
+{
+    id w = SELF, vc = ARG(0), old = WN(w)->root;
+    WN(w)->root = objc_retain(vc);
+    if (old) {
+        remove_from_super(msg0(old, "view"));
+        objc_release(old);
+    }
+    if (vc) {
+        id v = msg0(vc, "view");
+        VW(v)->center = (RtPoint){UI_SCREEN_W / 2, UI_SCREEN_H / 2};
+        VW(v)->bounds = (RtRect){0, 0, UI_SCREEN_W, UI_SCREEN_H};
+        insert_sub(w, v, -1);
+        rt_log("[ui] root view controller %s, view %s\n", objc_class_name(rd32(vc)), objc_class_name(rd32(v)));
+    }
+}
+static void w_setLevel(CPU *c) { WN(SELF)->level = ARGF(0); }
+static void w_level(CPU *c) { ret_f(c, WN(SELF)->level); }
+static void w_screen(CPU *c) { ret_i(c, screen_obj); }
+
+static void vc_init(CPU *c) { VC(SELF)->orientation = UI_ORIENTATION; ret_i(c, SELF); }
+static void vc_initWithNib(CPU *c)
+{
+    VC(SELF)->orientation = UI_ORIENTATION;
+    VC(SELF)->nib = objc_retain(ARG(0));
+    ret_i(c, SELF);
+}
+static void vc_loadView(CPU *c)
+{
+    u32 w[4] = {0, 0, f2bits(UI_SCREEN_W), f2bits(UI_SCREEN_H)};
+    id v = objc_msg(objc_alloc_instance(cls_view, 0), "initWithFrame:", 4, w);
+    msg1(SELF, "setView:", v);
+    objc_release(v);
+}
+static void vc_view(CPU *c)
+{
+    id self = SELF;
+    if (!VC(self)->view) {
+        msg0(self, "loadView");
+        if (VC(self)->view)
+            msg0(self, "viewDidLoad");
+    }
+    ret_i(c, VC(self)->view);
+}
+static void vc_setView(CPU *c)
+{
+    id self = SELF, v = ARG(0), old = VC(self)->view;
+    VC(self)->view = objc_retain(v);
+    if (v)
+        VW(v)->controller = self;
+    if (old) {
+        if (VW(old)->controller == self)
+            VW(old)->controller = 0;
+        objc_release(old);
+    }
+}
+static void vc_isViewLoaded(CPU *c) { ret_i(c, VC(SELF)->view != 0); }
+static void vc_dealloc(CPU *c)
+{
+    Controller *x = VC(SELF);
+    if (x->view && VW(x->view)->controller == SELF)
+        VW(x->view)->controller = 0;
+    objc_release(x->view);
+    objc_release(x->title);
+    objc_release(x->nib);
+    objc_free_instance(SELF);
+}
+static void vc_nextResponder(CPU *c)
+{
+    id v = VC(SELF)->view;
+    ret_i(c, v ? VW(v)->superview : 0);
+}
+static void vc_present(CPU *c)
+{
+    id self = SELF, vc = ARG(0);
+    if (!vc)
+        return;
+    VC(self)->presented = objc_retain(vc);
+    VC(vc)->presenting = self;
+    id v = msg0(vc, "view");
+    id w = AP(app_obj)->key_window;
+    msg1(vc, "viewWillAppear:", 0);
+    if (w)
+        insert_sub(w, v, -1);
+    msg1(vc, "viewDidAppear:", 0);
+    rt_log("[ui] %s presents %s\n", objc_class_name(rd32(self)), objc_class_name(rd32(vc)));
+}
+static void vc_presentCompletion(CPU *c)
+{
+    vc_present(c);
+    call_block(ARG(2), 0, 0);
+}
+static void vc_dismiss(CPU *c)
+{
+    id self = SELF, vc = VC(self)->presented;
+    if (!vc && VC(self)->presenting) {
+        vc = self;
+        self = VC(vc)->presenting;
+    }
+    if (!vc)
+        return;
+    msg1(vc, "viewWillDisappear:", 0);
+    if (VC(vc)->view)
+        remove_from_super(VC(vc)->view);
+    msg1(vc, "viewDidDisappear:", 0);
+    VC(vc)->presenting = 0;
+    VC(self)->presented = 0;
+    objc_release(vc);
+}
+static void vc_dismissCompletion(CPU *c)
+{
+    u32 block = ARG(1);
+    vc_dismiss(c);
+    call_block(block, 0, 0);
+}
+static void vc_presented(CPU *c) { ret_i(c, VC(SELF)->presented); }
+static void vc_presenting(CPU *c) { ret_i(c, VC(SELF)->presenting); }
+static void vc_parent(CPU *c) { ret_i(c, VC(SELF)->parent ? VC(SELF)->parent : VC(SELF)->presenting); }
+static void vc_orientation(CPU *c) { ret_i(c, UI_ORIENTATION); }
+static void vc_shouldAutorotate(CPU *c) { ret_i(c, ARG(0) == 1); }
+static void vc_title(CPU *c) { ret_i(c, VC(SELF)->title); }
+static void vc_setTitle(CPU *c)
+{
+    id old = VC(SELF)->title;
+    VC(SELF)->title = objc_retain(msg0(ARG(0), "copy"));
+    objc_release(old);
+}
+
+static void a_shared(CPU *c) { ret_i(c, app_obj); }
+static void a_delegate(CPU *c) { ret_i(c, AP(SELF)->delegate); }
+static void a_setDelegate(CPU *c) { AP(SELF)->delegate = ARG(0); }
+static void a_keyWindow(CPU *c) { ret_i(c, AP(SELF)->key_window); }
+static void a_windows(CPU *c)
+{
+    id w = AP(SELF)->windows;
+    ret_i(c, w ? w : objc_autorelease(ns_array_new(NULL, 0)));
+}
+static void a_setIdle(CPU *c) { AP(SELF)->idle_off = ARG(0) & 0xff; }
+static void a_idle(CPU *c) { ret_i(c, AP(SELF)->idle_off); }
+static void a_setBarHidden(CPU *c) { AP(SELF)->bar_hidden = ARG(0) & 0xff; }
+static void a_barHidden(CPU *c) { ret_i(c, AP(SELF)->bar_hidden); }
+static void a_barOrientation(CPU *c) { ret_i(c, AP(SELF)->bar_orientation); }
+static void a_setBarOrientation(CPU *c)
+{
+    static u32 logged = 0xffffffffu;
+    AP(SELF)->bar_orientation = ARG(0);
+    if (ARG(0) != logged) {
+        logged = ARG(0);
+        rt_log("[ui] status bar orientation %u\n", ARG(0));
+    }
+}
+static void a_barFrame(CPU *c) { put_rect(ST_RET, (RtRect){0, 0, 0, 0}); }
+static void a_openURL(CPU *c)
+{
+    rt_log("[ui] openURL: %s (not opened)\n", ns_describe(ARG(0)));
+    ret_i(c, 0);
+}
+static void a_state(CPU *c) { ret_i(c, AP(SELF)->state); }
+static void a_badge(CPU *c) { ret_i(c, AP(SELF)->badge); }
+static void a_setBadge(CPU *c) { AP(SELF)->badge = ARG(0); }
+static void a_bgTask(CPU *c) { ret_i(c, 0); }
+static void a_emptyArray(CPU *c) { ret_i(c, objc_autorelease(ns_array_new(NULL, 0))); }
+static void a_sendAction(CPU *c)
+{
+    if (ARG(1))
+        msg1(ARG(1), sel_name(ARG(0)), ARG(2));
+    ret_i(c, ARG(1) != 0);
+}
+
+static void s_main(CPU *c) { ret_i(c, screen_obj); }
+static void s_screens(CPU *c)
+{
+    u32 s = screen_obj;
+    ret_i(c, objc_autorelease(ns_array_new(&s, 1)));
+}
+static void s_bounds(CPU *c) { put_rect(ST_RET, (RtRect){0, 0, UI_SCREEN_W, UI_SCREEN_H}); }
+static void s_appFrame(CPU *c) { put_rect(ST_RET, (RtRect){0, 0, UI_SCREEN_W, UI_SCREEN_H}); }
+static void s_scale(CPU *c) { ret_f(c, ui_scale); }
+static id mode_obj;
+static void s_mode(CPU *c) { ret_i(c, singleton(&mode_obj, "UIScreenMode", 8)); }
+static void s_modes(CPU *c)
+{
+    u32 m = singleton(&mode_obj, "UIScreenMode", 8);
+    ret_i(c, objc_autorelease(ns_array_new(&m, 1)));
+}
+static void sm_size(CPU *c) { put_size(ST_RET, (RtSize){UI_SCREEN_W * ui_scale, UI_SCREEN_H * ui_scale}); }
+static void s_brightness(CPU *c) { ret_f(c, 1.0f); }
+
+static const char dev_model[] = "iPad2,1";
+static void d_current(CPU *c) { ret_i(c, device_obj); }
+static void d_model(CPU *c) { ret_i(c, ns_string("iPad")); }
+static void d_systemName(CPU *c) { ret_i(c, ns_string("iPhone OS")); }
+static void d_systemVersion(CPU *c) { ret_i(c, ns_string("5.1")); }
+static void d_name(CPU *c) { ret_i(c, ns_string("iPad")); }
+static void d_udid(CPU *c) { ret_i(c, ns_string("0123456789abcdef0123456789abcdef01234567")); }
+static void d_orientation(CPU *c) { ret_i(c, UI_ORIENTATION); }
+static void d_idiom(CPU *c) { ret_i(c, 1); }
+static void d_battery(CPU *c) { ret_f(c, 1.0f); }
+static void d_batteryState(CPU *c) { ret_i(c, 3); }
+
+static id color(u32 k, float r, float g, float b, float a)
+{
+    id o = ns_alloc(k, sizeof(Color));
+    Color *x = GP(o);
+    x->r = r, x->g = g, x->b = b, x->a = a;
+    return objc_autorelease(o);
+}
+static void col_rgba(CPU *c) { ret_i(c, color(SELF, ARGF(0), ARGF(1), ARGF(2), ARGF(3))); }
+static void col_white(CPU *c) { ret_i(c, color(SELF, ARGF(0), ARGF(0), ARGF(0), ARGF(1))); }
+static void col_init_rgba(CPU *c)
+{
+    Color *x = GP(SELF);
+    x->r = ARGF(0), x->g = ARGF(1), x->b = ARGF(2), x->a = ARGF(3);
+    ret_i(c, SELF);
+}
+#define NAMED_COLOR(fn, r, g, b, a) static void fn(CPU *c) { ret_i(c, color(SELF, r, g, b, a)); }
+NAMED_COLOR(col_black, 0, 0, 0, 1)
+NAMED_COLOR(col_whiteC, 1, 1, 1, 1)
+NAMED_COLOR(col_clear, 0, 0, 0, 0)
+NAMED_COLOR(col_red, 1, 0, 0, 1)
+NAMED_COLOR(col_green, 0, 1, 0, 1)
+NAMED_COLOR(col_blue, 0, 0, 1, 1)
+NAMED_COLOR(col_gray, 0.5f, 0.5f, 0.5f, 1)
+NAMED_COLOR(col_dgray, 1 / 3.0f, 1 / 3.0f, 1 / 3.0f, 1)
+NAMED_COLOR(col_lgray, 2 / 3.0f, 2 / 3.0f, 2 / 3.0f, 1)
+NAMED_COLOR(col_yellow, 1, 1, 0, 1)
+NAMED_COLOR(col_orange, 1, 0.5f, 0, 1)
+static void col_withAlpha(CPU *c)
+{
+    Color *x = GP(SELF);
+    ret_i(c, color(rd32(SELF), x->r, x->g, x->b, ARGF(0)));
+}
+static void col_cg(CPU *c) { ret_i(c, SELF); }
+static void col_set(CPU *c) { (void)c; }
+
+static void font_sized(CPU *c)
+{
+    int named = c->r[1] == sel_get("fontWithName:size:");
+    id o = ns_alloc(SELF, sizeof(Font));
+    Font *f = GP(o);
+    f->size = named ? ARGF(1) : ARGF(0);
+    f->name = objc_retain(named ? ARG(0) : ns_string("Helvetica"));
+    ret_i(c, objc_autorelease(o));
+}
+static void font_size(CPU *c) { ret_f(c, ((Font *)GP(SELF))->size); }
+static void font_name(CPU *c) { ret_i(c, ((Font *)GP(SELF))->name); }
+static void font_lineHeight(CPU *c) { ret_f(c, ((Font *)GP(SELF))->size * 1.2f); }
+static void font_withSize(CPU *c)
+{
+    id o = ns_alloc(rd32(SELF), sizeof(Font));
+    ((Font *)GP(o))->size = ARGF(0);
+    ((Font *)GP(o))->name = objc_retain(((Font *)GP(SELF))->name);
+    ret_i(c, objc_autorelease(o));
+}
+
+static void t_locationInView(CPU *c)
+{
+    Touch *t = TC(ST_SELF);
+    put_point(ST_RET, convert(t->loc, t->window, ST_ARG(0)));
+}
+static void t_prevInView(CPU *c)
+{
+    Touch *t = TC(ST_SELF);
+    put_point(ST_RET, convert(t->prev, t->window, ST_ARG(0)));
+}
+static void t_phase(CPU *c) { ret_i(c, TC(SELF)->phase); }
+static void t_taps(CPU *c) { ret_i(c, TC(SELF)->taps); }
+static void t_time(CPU *c) { ret_d(c, TC(SELF)->t); }
+static void t_view(CPU *c) { ret_i(c, TC(SELF)->view); }
+static void t_window(CPU *c) { ret_i(c, TC(SELF)->window); }
+static void t_dealloc(CPU *c)
+{
+    objc_release(TC(SELF)->view);
+    objc_release(TC(SELF)->window);
+    objc_free_instance(SELF);
+}
+static void e_all(CPU *c) { ret_i(c, ((Event *)GP(SELF))->touches); }
+static void e_forView(CPU *c)
+{
+    id all = ((Event *)GP(SELF))->touches, out = ns_set_new(NULL, 0);
+    id arr = msg0(all, "allObjects");
+    for (u32 i = 0, n = ns_array_count(arr); i < n; i++) {
+        id t = ns_array_at(arr, i);
+        if (TC(t)->view == ARG(0) || TC(t)->window == ARG(0))
+            msg1(out, "addObject:", t);
+    }
+    ret_i(c, out);
+}
+static void e_time(CPU *c) { ret_d(c, ((Event *)GP(SELF))->t); }
+static void e_type(CPU *c) { ret_i(c, 0); }
+static void e_dealloc(CPU *c)
+{
+    objc_release(((Event *)GP(SELF))->touches);
+    objc_free_instance(SELF);
+}
+
+static RtPoint screen_from_landscape(float lx, float ly)
+{
+    if (UI_ORIENTATION == 3)
+        return (RtPoint){UI_SCREEN_W - ly, lx};
+    return (RtPoint){ly, UI_SCREEN_H - lx};
+}
+
+static id top_window(void)
+{
+    App *a = AP(app_obj);
+    if (a->key_window && !VW(a->key_window)->hidden)
+        return a->key_window;
+    if (a->windows)
+        for (u32 n = ns_array_count(a->windows); n-- > 0;) {
+            id w = ns_array_at(a->windows, n);
+            if (!VW(w)->hidden)
+                return w;
+        }
+    return 0;
+}
+
+static id fingers[UI_FINGERS];
+static double last_tap_time;
+static RtPoint last_tap_at;
+static int last_taps;
+static const char *const phase_sel[] = {"touchesBegan:withEvent:", "touchesMoved:withEvent:", "",
+                                        "touchesEnded:withEvent:", "touchesCancelled:withEvent:"};
+
+int ui_touch_point(float lx, float ly, float *vx, float *vy)
+{
+    RtPoint sp = screen_from_landscape(lx, ly);
+    id w = top_window();
+    RtPoint wp = w ? convert(sp, 0, w) : sp;
+    id v = w ? hit_test(w, wp) : 0;
+    if (!v)
+        return 0;
+    RtPoint p = convert(wp, w, v);
+    *vx = p.x, *vy = p.y;
+    return 1;
+}
+
+void ui_touch_event(int finger, int phase, float lx, float ly)
+{
+    if (finger < 0 || finger >= UI_FINGERS || phase < 0 || phase > 4 || phase == 2 || !app_obj)
+        return;
+    RtPoint sp = screen_from_landscape(lx, ly);
+    double now = ns_now();
+    u32 mark = objc_pool_push();
+    id t = fingers[finger];
+    if (phase == UI_TOUCH_BEGAN) {
+        if (t)
+            goto out;
+        id w = top_window();
+        RtPoint wp = w ? convert(sp, 0, w) : sp;
+        id v = w ? hit_test(w, wp) : 0;
+        if (!v)
+            goto out;
+        t = ns_alloc(cls("UITouch"), sizeof(Touch));
+        Touch *x = TC(t);
+        x->view = objc_retain(v);
+        x->window = objc_retain(w);
+        x->loc = x->prev = wp;
+        x->finger = (u32)finger;
+        float dx = sp.x - last_tap_at.x, dy = sp.y - last_tap_at.y;
+        last_taps = now - last_tap_time < 0.35 && dx * dx + dy * dy < 400 ? last_taps + 1 : 1;
+        x->taps = (u32)last_taps;
+        last_tap_time = now;
+        last_tap_at = sp;
+        fingers[finger] = t;
+    } else {
+        if (!t)
+            goto out;
+        Touch *x = TC(t);
+        RtPoint wp = convert(sp, 0, x->window);
+        if (phase == UI_TOUCH_MOVED && wp.x == x->loc.x && wp.y == x->loc.y)
+            goto out;
+        x->prev = x->loc;
+        x->loc = wp;
+    }
+    Touch *x = TC(t);
+    x->phase = (u32)phase;
+    x->t = now;
+    id ev = ns_alloc(cls("UIEvent"), sizeof(Event));
+    u32 all[UI_FINGERS], n = 0;
+    for (int i = 0; i < UI_FINGERS; i++)
+        if (fingers[i])
+            all[n++] = fingers[i];
+    ((Event *)GP(ev))->touches = objc_retain(ns_set_new(all, n));
+    ((Event *)GP(ev))->t = now;
+    objc_autorelease(ev);
+    if (rt_trace)
+        rt_log("[touch] %d %s (%.0f, %.0f) -> %s\n", finger, phase_sel[phase], x->loc.x, x->loc.y,
+               objc_class_name(rd32(x->view)));
+    msg2(x->view, phase_sel[phase], ns_set_new(&t, 1), ev);
+    if (phase == UI_TOUCH_ENDED || phase == UI_TOUCH_CANCELLED) {
+        fingers[finger] = 0;
+        objc_release(t);
+    }
+out:
+    objc_pool_pop(mark);
+}
+
+typedef struct { u32 isa, delegate; double interval; } Accel;
+typedef struct { u32 isa, pad; double t, x, y, z; } Accel_;
+static void ac_shared(CPU *c) { ret_i(c, singleton(&accel_obj, "UIAccelerometer", sizeof(Accel))); }
+static void ac_setDelegate(CPU *c)
+{
+    ((Accel *)GP(SELF))->delegate = ARG(0);
+    rt_log("[ui] accelerometer delegate %s\n", ARG(0) ? objc_class_name(rd32(ARG(0))) : "nil");
+}
+static void ac_delegate(CPU *c) { ret_i(c, ((Accel *)GP(SELF))->delegate); }
+static void ac_setInterval(CPU *c) { ((Accel *)GP(SELF))->interval = ARGD(0); }
+static void ac_interval(CPU *c) { ret_d(c, ((Accel *)GP(SELF))->interval); }
+static void cm_alloc(CPU *c) { ret_i(c, 0); }
+static void acc_t(CPU *c) { ret_d(c, ((Accel_ *)GP(SELF))->t); }
+static void acc_x(CPU *c) { ret_d(c, ((Accel_ *)GP(SELF))->x); }
+static void acc_y(CPU *c) { ret_d(c, ((Accel_ *)GP(SELF))->y); }
+static void acc_z(CPU *c) { ret_d(c, ((Accel_ *)GP(SELF))->z); }
+
+static void post(const char *note) { ns_post_notification(note, app_obj); }
+
+static void deliver(id delegate, const char *sel, const char *note)
+{
+    u32 mark = objc_pool_push();
+    if (delegate && objc_responds(delegate, sel))
+        msg1(delegate, sel, app_obj);
+    if (note)
+        post(note);
+    objc_pool_pop(mark);
+}
+
+#define QUIT_WRITE_WAIT_MS 2000
+
+_Noreturn void ui_terminate(const char *why)
+{
+    rt_log("[ui] %s: the application terminates\n", why);
+    SDL_SetWindowRelativeMouseMode(ui_window, false);
+    audio_silence();
+    ns_defaults_save();
+    int open = rt_writes_finish(QUIT_WRITE_WAIT_MS);
+    if (open)
+        rt_log("[ui] %d file(s) still open for writing after %d ms\n", open, QUIT_WRITE_WAIT_MS);
+    rt_unimpl_report();
+    TerminateProcess(GetCurrentProcess(), 0);
+    ExitProcess(0);
+}
+
+void ui_pump(void)
+{
+    static int busy;
+    if (!ui_window || busy)
+        return;
+    busy = 1;
+    SDL_Event e;
+    while (SDL_PollEvent(&e)) {
+        int alt = e.type == SDL_EVENT_KEY_DOWN && (e.key.mod & SDL_KMOD_ALT) != 0;
+        if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
+            ui_terminate("window closed");
+        else if (alt && e.key.key == SDLK_F4)
+            ui_terminate("Alt+F4");
+        else if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && alt &&
+                 (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER))
+            win_toggle_fullscreen();
+        else if (e.type == SDL_EVENT_KEY_DOWN && alt && (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER))
+            continue;
+        else if (e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED || e.type == SDL_EVENT_WINDOW_EXPOSED ||
+                 e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED || e.type == SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED ||
+                 e.type == SDL_EVENT_DISPLAY_DESKTOP_MODE_CHANGED)
+            win_mark_stale();
+        else if (!movie_event(&e))
+            game_input_event(&e);
+    }
+    game_frame_tick();
+    busy = 0;
+}
+
+
+u32 h_UIApplicationMain(u32 argc, u32 argv, u32 principal, u32 delegate_name)
+{
+    (void)argc;
+    (void)argv;
+    timeBeginPeriod(1);
+    win_create();
+    u32 pc = principal ? objc_getClass_addr(ns_utf8(principal)) : 0;
+    id app = msg0(objc_alloc_instance(pc ? pc : cls_app, 0), "init");
+    if (!app_obj)
+        app_obj = app;
+    AP(app_obj)->bar_orientation = UI_ORIENTATION;
+    id delegate = 0;
+    if (delegate_name) {
+        u32 dc = objc_getClass_addr(ns_utf8(delegate_name));
+        if (!dc)
+            rt_fatal("UIApplicationMain: no delegate class %s", ns_utf8(delegate_name));
+        delegate = msg0(msg0(dc, "alloc"), "init");
+        msg1(app_obj, "setDelegate:", delegate);
+    } else {
+        rt_unimpl("UIApplicationMain without a delegate class name (main nib)", rt_cpu()->r[14]);
+    }
+    rt_log("[ui] UIApplicationMain: application %s, delegate %s\n", objc_class_name(rd32(app_obj)),
+           delegate ? objc_class_name(rd32(delegate)) : "none");
+    double t0 = ns_now();
+    u32 mark = objc_pool_push();
+    if (delegate && objc_responds(delegate, "application:didFinishLaunchingWithOptions:")) {
+        rt_log("[ui] -[%s application:didFinishLaunchingWithOptions:]\n", objc_class_name(rd32(delegate)));
+        msg2(delegate, "application:didFinishLaunchingWithOptions:", app_obj, 0);
+    } else if (delegate && objc_responds(delegate, "applicationDidFinishLaunching:")) {
+        rt_log("[ui] -[%s applicationDidFinishLaunching:]\n", objc_class_name(rd32(delegate)));
+        msg1(delegate, "applicationDidFinishLaunching:", app_obj);
+    }
+    post("UIApplicationDidFinishLaunchingNotification");
+    objc_pool_pop(mark);
+    rt_log("[ui] launch delegate returned after %.2f s\n", ns_now() - t0);
+    deliver(delegate, "applicationDidBecomeActive:", "UIApplicationDidBecomeActiveNotification");
+    rt_log("[ui] running the main loop\n");
+    for (;;) {
+        double next = ns_run_loop_once();
+        if (next > 0.0005) {
+            int ms = (int)(next * 1000.0);
+            SDL_WaitEventTimeout(NULL, ms > 50 ? 50 : ms);
+        }
+    }
+}
+
+static u32 sysctl_value(const void *v, u32 n, u32 oldp, u32 oldlenp)
+{
+    u32 room = oldlenp ? rd32(oldlenp) : 0;
+    if (oldlenp)
+        wr32(oldlenp, n);
+    if (!oldp)
+        return 0;
+    if (room < n)
+        return (u32)-1;
+    memcpy(GP(oldp), v, n);
+    return 0;
+}
+static u32 sysctl_named(const char *name, u32 oldp, u32 oldlenp)
+{
+    u32 i4;
+    u64 i8;
+    if (!strcmp(name, "hw.machine"))
+        return sysctl_value(dev_model, (u32)strlen(dev_model) + 1, oldp, oldlenp);
+    if (!strcmp(name, "hw.model")) {
+        return sysctl_value("K93AP", 6, oldp, oldlenp);
+    }
+    if (!strcmp(name, "hw.ncpu") || !strcmp(name, "hw.activecpu") || !strcmp(name, "hw.physicalcpu"))
+        return i4 = 2, sysctl_value(&i4, 4, oldp, oldlenp);
+    if (!strcmp(name, "hw.physmem") || !strcmp(name, "hw.usermem"))
+        return i4 = 512u << 20, sysctl_value(&i4, 4, oldp, oldlenp);
+    if (!strcmp(name, "hw.memsize"))
+        return i8 = 512ull << 20, sysctl_value(&i8, 8, oldp, oldlenp);
+    if (!strcmp(name, "hw.cpufrequency") || !strcmp(name, "hw.cpufrequency_max"))
+        return i4 = 1000000000u, sysctl_value(&i4, 4, oldp, oldlenp);
+    if (!strcmp(name, "kern.osrelease"))
+        return sysctl_value("11.0.0", 7, oldp, oldlenp);
+    if (!strcmp(name, "kern.osversion"))
+        return sysctl_value("9B176", 6, oldp, oldlenp);
+    rt_log("[ui] sysctl %s: not known\n", name);
+    return (u32)-1;
+}
+u32 h_sysctlbyname(u32 name, u32 oldp, u32 oldlenp, u32 newp, u32 newlen)
+{
+    (void)newp;
+    (void)newlen;
+    return sysctl_named((const char *)GP(name), oldp, oldlenp);
+}
+u32 h_sysctl(u32 mib, u32 n, u32 oldp, u32 oldlenp, u32 newp, u32 newlen)
+{
+    (void)newp;
+    (void)newlen;
+    u32 a = n > 0 ? rd32(mib) : 0, b = n > 1 ? rd32(mib + 4) : 0;
+    static const char *const hw[] = {NULL, "hw.machine", "hw.model", "hw.ncpu", NULL, "hw.physmem", "hw.usermem"};
+    if (a == 6 && b < 7 && hw[b])
+        return sysctl_named(hw[b], oldp, oldlenp);
+    if (a == 6 && b == 24)
+        return sysctl_named("hw.memsize", oldp, oldlenp);
+    if (a == 6 && b == 15)
+        return sysctl_named("hw.cpufrequency", oldp, oldlenp);
+    if (a == 1 && b == 2)
+        return sysctl_named("kern.osrelease", oldp, oldlenp);
+    rt_log("[ui] sysctl {%u, %u, ...} (%u names): not known\n", a, b, n);
+    return (u32)-1;
+}
+u32 h_uname(u32 buf)
+{
+    char *u = GP(buf);
+    memset(u, 0, 5 * 256);
+    strcpy(u, "Darwin");
+    strcpy(u + 256, "iPad");
+    strcpy(u + 512, "11.0.0");
+    strcpy(u + 768, "Darwin Kernel Version 11.0.0");
+    strcpy(u + 1024, dev_model);
+    return 0;
+}
+
+void ui_init(void)
+{
+    main_tid = GetCurrentThreadId();
+    objc_host_size("UIApplication", sizeof(App));
+    objc_host_size("UIView", sizeof(View));
+    objc_host_size("UIWindow", sizeof(Window));
+    objc_host_size("UIImageView", sizeof(ImageView));
+    objc_host_size("UIViewController", sizeof(Controller));
+    objc_host_size("CALayer", sizeof(Layer));
+    cls_view = cls("UIView");
+    cls_layer = cls("CALayer");
+    cls_app = cls("UIApplication");
+    screen_obj = ns_alloc(cls("UIScreen"), 8);
+    device_obj = ns_alloc(cls("UIDevice"), 8);
+
+    static const NsMethod responder[] = {
+        {"nextResponder", r_next, 0}, {"isFirstResponder", r_no, 0}, {"becomeFirstResponder", r_yes, 0},
+        {"resignFirstResponder", r_yes, 0}, {"canBecomeFirstResponder", r_no, 0},
+        {"touchesBegan:withEvent:", r_forward, 0}, {"touchesMoved:withEvent:", r_forward, 0},
+        {"touchesEnded:withEvent:", r_forward, 0}, {"touchesCancelled:withEvent:", r_forward, 0},
+        {"motionBegan:withEvent:", r_nop, 0}, {"motionEnded:withEvent:", r_nop, 0},
+        {"motionCancelled:withEvent:", r_nop, 0}, {NULL, NULL, 0}};
+    ns_methods("UIResponder", responder);
+
+    static const NsMethod layer[] = {
+        {"init", ly_init, 0}, {"layer", ly_layer, 1}, {"bounds", ly_bounds, 0}, {"setBounds:", ly_setBounds, 0},
+        {"frame", ly_frame, 0}, {"setFrame:", ly_setFrame, 0}, {"position", ly_position, 0},
+        {"setPosition:", ly_setPosition, 0}, {"setOpaque:", ly_setOpaque, 0}, {"isOpaque", ly_isOpaque, 0},
+        {"opaque", ly_isOpaque, 0}, {"setHidden:", ly_setHidden, 0}, {"setOpacity:", ly_setOpacity, 0},
+        {"opacity", ly_opacity, 0}, {"setContentsScale:", ly_setScale, 0}, {"contentsScale", ly_scale, 0},
+        {"setDrawableProperties:", ly_setProps, 0}, {"drawableProperties", ly_props, 0},
+        {"delegate", ly_delegate, 0}, {"setDelegate:", ly_setDelegate, 0}, {"sublayers", ly_sublayers, 0},
+        {"addSublayer:", ly_addSublayer, 0}, {"dealloc", ly_dealloc, 0}, {"anchorPoint", ly_anchor, 0},
+        {"setAnchorPoint:", ly_setAnchor, 0}, {"transform", ly_transform3d, 0}, {"setTransform:", r_nop, 0},
+        {"setNeedsDisplay", r_nop, 0}, {"setMasksToBounds:", r_nop, 0}, {"setCornerRadius:", r_nop, 0},
+        {"setBorderWidth:", r_nop, 0}, {"setBorderColor:", r_nop, 0}, {"setShadowOpacity:", r_nop, 0},
+        {"setShadowColor:", r_nop, 0}, {"setShadowOffset:", r_nop, 0}, {"setShadowRadius:", r_nop, 0},
+        {"addAnimation:forKey:", r_nop, 0}, {"removeAllAnimations", r_nop, 0},
+        {"removeAnimationForKey:", r_nop, 0}, {"setContents:", r_nop, 0}, {NULL, NULL, 0}};
+    ns_methods("CALayer", layer);
+
+    static const NsMethod view[] = {
+        {"layerClass", v_layerClass, 1}, {"init", v_init, 0}, {"initWithFrame:", v_initWithFrame, 0},
+        {"initWithCoder:", v_initWithCoder, 0}, {"dealloc", v_dealloc, 0}, {"frame", v_frame, 0},
+        {"setFrame:", v_setFrame, 0}, {"bounds", v_bounds, 0}, {"setBounds:", v_setBounds, 0},
+        {"center", v_center, 0}, {"setCenter:", v_setCenter, 0}, {"transform", v_transform, 0},
+        {"setTransform:", v_setTransform, 0}, {"layer", v_layer, 0}, {"superview", v_superview, 0},
+        {"window", v_window, 0}, {"subviews", v_subviews, 0}, {"nextResponder", v_nextResponder, 0},
+        {"addSubview:", v_addSubview, 0}, {"insertSubview:atIndex:", v_insertAt, 0},
+        {"insertSubview:aboveSubview:", v_insertAbove, 0}, {"insertSubview:belowSubview:", v_insertBelow, 0},
+        {"removeFromSuperview", v_removeFromSuperview, 0}, {"bringSubviewToFront:", v_bringToFront, 0},
+        {"sendSubviewToBack:", v_sendToBack, 0}, {"isDescendantOfView:", v_isDescendant, 0},
+        {"viewWithTag:", v_viewWithTag, 0}, {"setHidden:", v_setHidden, 0}, {"isHidden", v_isHidden, 0},
+        {"hidden", v_isHidden, 0}, {"setAlpha:", v_setAlpha, 0}, {"alpha", v_alpha, 0}, {"setTag:", v_setTag, 0},
+        {"tag", v_tag, 0}, {"setUserInteractionEnabled:", v_setInteraction, 0},
+        {"isUserInteractionEnabled", v_interaction, 0}, {"setMultipleTouchEnabled:", v_setMultitouch, 0},
+        {"isMultipleTouchEnabled", v_multitouch, 0}, {"setExclusiveTouch:", v_setExclusive, 0},
+        {"setClipsToBounds:", v_setClips, 0}, {"clipsToBounds", v_clips, 0}, {"setOpaque:", v_setOpaque, 0},
+        {"isOpaque", v_isOpaque, 0}, {"setBackgroundColor:", v_setBg, 0}, {"backgroundColor", v_bg, 0},
+        {"setAutoresizingMask:", v_setAutoresize, 0}, {"autoresizingMask", v_autoresize, 0},
+        {"setAutoresizesSubviews:", r_nop, 0}, {"setContentMode:", v_setContentMode, 0},
+        {"contentMode", v_contentMode, 0}, {"setContentScaleFactor:", v_setScale, 0},
+        {"contentScaleFactor", v_scale, 0}, {"setNeedsDisplay", r_nop, 0}, {"setNeedsLayout", r_nop, 0},
+        {"layoutIfNeeded", r_nop, 0}, {"layoutSubviews", r_nop, 0}, {"sizeToFit", r_nop, 0},
+        {"sizeThatFits:", v_sizeThatFits, 0}, {"drawRect:", r_nop, 0}, {"convertPoint:toView:", v_convertPointTo, 0},
+        {"convertPoint:fromView:", v_convertPointFrom, 0}, {"convertRect:toView:", v_convertRectTo, 0},
+        {"convertRect:fromView:", v_convertRectFrom, 0}, {"hitTest:withEvent:", v_hitTest, 0},
+        {"pointInside:withEvent:", v_pointInside, 0}, {"addGestureRecognizer:", v_addGesture, 0},
+        {"gestureRecognizers", v_gestures, 0}, {"removeGestureRecognizer:", r_nop, 0}, {"endEditing:", r_yes, 0},
+        {"willMoveToSuperview:", r_nop, 0}, {"didMoveToSuperview", r_nop, 0}, {"didMoveToWindow", r_nop, 0},
+        {"didAddSubview:", r_nop, 0}, {"willRemoveSubview:", r_nop, 0}, {"setNeedsDisplayInRect:", r_nop, 0},
+        {"beginAnimations:context:", va_begin, 1}, {"commitAnimations", va_commit, 1},
+        {"setAnimationDuration:", r_nop, 1}, {"setAnimationDelegate:", va_setDelegate, 1},
+        {"setAnimationDidStopSelector:", va_setStop, 1}, {"setAnimationCurve:", r_nop, 1},
+        {"setAnimationsEnabled:", r_nop, 1}, {"setAnimationDelay:", r_nop, 1},
+        {"setAnimationBeginsFromCurrentState:", r_nop, 1}, {"setAnimationTransition:forView:cache:", r_nop, 1},
+        {"setAnimationRepeatCount:", r_nop, 1}, {"setAnimationWillStartSelector:", r_nop, 1},
+        {"animateWithDuration:animations:", va_animate, 1},
+        {"animateWithDuration:animations:completion:", va_animateCompletion, 1},
+        {"animateWithDuration:delay:options:animations:completion:", va_animateDelay, 1}, {NULL, NULL, 0}};
+    ns_methods("UIView", view);
+
+    static const NsMethod window[] = {
+        {"initWithFrame:", w_initWithFrame, 0}, {"makeKeyAndVisible", w_makeKeyAndVisible, 0},
+        {"makeKeyWindow", w_makeKey, 0}, {"isKeyWindow", w_isKey, 0}, {"rootViewController", w_root, 0},
+        {"setRootViewController:", w_setRoot, 0}, {"setWindowLevel:", w_setLevel, 0}, {"windowLevel", w_level, 0},
+        {"screen", w_screen, 0}, {"setScreen:", r_nop, 0}, {"resignKeyWindow", r_nop, 0},
+        {"becomeKeyWindow", r_nop, 0}, {NULL, NULL, 0}};
+    ns_methods("UIWindow", window);
+
+    static const NsMethod image_view[] = {
+        {"initWithImage:", iv_initWithImage, 0}, {"image", iv_image, 0}, {"setImage:", iv_setImage, 0},
+        {"dealloc", iv_dealloc, 0}, {NULL, NULL, 0}};
+    ns_methods("UIImageView", image_view);
+
+    static const NsMethod controller[] = {
+        {"init", vc_init, 0}, {"initWithNibName:bundle:", vc_initWithNib, 0}, {"loadView", vc_loadView, 0},
+        {"view", vc_view, 0}, {"setView:", vc_setView, 0}, {"isViewLoaded", vc_isViewLoaded, 0},
+        {"dealloc", vc_dealloc, 0}, {"nextResponder", vc_nextResponder, 0}, {"viewDidLoad", r_nop, 0},
+        {"viewDidUnload", r_nop, 0}, {"viewWillAppear:", r_nop, 0}, {"viewDidAppear:", r_nop, 0},
+        {"viewWillDisappear:", r_nop, 0}, {"viewDidDisappear:", r_nop, 0}, {"didReceiveMemoryWarning", r_nop, 0},
+        {"presentModalViewController:animated:", vc_present, 0},
+        {"presentViewController:animated:completion:", vc_presentCompletion, 0},
+        {"dismissModalViewControllerAnimated:", vc_dismiss, 0},
+        {"dismissViewControllerAnimated:completion:", vc_dismissCompletion, 0},
+        {"modalViewController", vc_presented, 0}, {"presentedViewController", vc_presented, 0},
+        {"presentingViewController", vc_presenting, 0}, {"parentViewController", vc_parent, 0},
+        {"interfaceOrientation", vc_orientation, 0},
+        {"shouldAutorotateToInterfaceOrientation:", vc_shouldAutorotate, 0}, {"title", vc_title, 0},
+        {"setTitle:", vc_setTitle, 0}, {"setWantsFullScreenLayout:", r_nop, 0},
+        {"setModalTransitionStyle:", r_nop, 0}, {"setModalPresentationStyle:", r_nop, 0},
+        {"navigationItem", r_next, 0}, {"navigationController", r_next, 0}, {"tabBarItem", r_next, 0},
+        {"willRotateToInterfaceOrientation:duration:", r_nop, 0},
+        {"didRotateFromInterfaceOrientation:", r_nop, 0}, {"setHidesBottomBarWhenPushed:", r_nop, 0},
+        {"setContentSizeForViewInPopover:", r_nop, 0}, {NULL, NULL, 0}};
+    ns_methods("UIViewController", controller);
+
+    static const NsMethod app[] = {
+        {"sharedApplication", a_shared, 1}, {"delegate", a_delegate, 0}, {"setDelegate:", a_setDelegate, 0},
+        {"keyWindow", a_keyWindow, 0}, {"windows", a_windows, 0}, {"setIdleTimerDisabled:", a_setIdle, 0},
+        {"isIdleTimerDisabled", a_idle, 0}, {"setStatusBarHidden:", a_setBarHidden, 0},
+        {"setStatusBarHidden:animated:", a_setBarHidden, 0}, {"setStatusBarHidden:withAnimation:", a_setBarHidden, 0},
+        {"isStatusBarHidden", a_barHidden, 0}, {"statusBarOrientation", a_barOrientation, 0},
+        {"setStatusBarOrientation:", a_setBarOrientation, 0},
+        {"setStatusBarOrientation:animated:", a_setBarOrientation, 0}, {"statusBarFrame", a_barFrame, 0},
+        {"setStatusBarStyle:", r_nop, 0}, {"setStatusBarStyle:animated:", r_nop, 0}, {"openURL:", a_openURL, 0},
+        {"canOpenURL:", r_no, 0}, {"applicationState", a_state, 0},
+        {"registerForRemoteNotificationTypes:", r_nop, 0}, {"unregisterForRemoteNotifications", r_nop, 0},
+        {"enabledRemoteNotificationTypes", r_no, 0}, {"applicationIconBadgeNumber", a_badge, 0},
+        {"setApplicationIconBadgeNumber:", a_setBadge, 0}, {"cancelAllLocalNotifications", r_nop, 0},
+        {"scheduleLocalNotification:", r_nop, 0}, {"cancelLocalNotification:", r_nop, 0},
+        {"presentLocalNotificationNow:", r_nop, 0}, {"scheduledLocalNotifications", a_emptyArray, 0},
+        {"beginBackgroundTaskWithExpirationHandler:", a_bgTask, 0}, {"endBackgroundTask:", r_nop, 0},
+        {"setNetworkActivityIndicatorVisible:", r_nop, 0}, {"isNetworkActivityIndicatorVisible", r_no, 0},
+        {"beginIgnoringInteractionEvents", r_nop, 0}, {"endIgnoringInteractionEvents", r_nop, 0},
+        {"isIgnoringInteractionEvents", r_no, 0}, {"setApplicationSupportsShakeToEdit:", r_nop, 0},
+        {"sendAction:to:from:forEvent:", a_sendAction, 0}, {"backgroundTimeRemaining", r_no, 0},
+        {NULL, NULL, 0}};
+    ns_methods("UIApplication", app);
+
+    static const NsMethod screen[] = {
+        {"mainScreen", s_main, 1}, {"screens", s_screens, 1}, {"bounds", s_bounds, 0},
+        {"applicationFrame", s_appFrame, 0}, {"scale", s_scale, 0}, {"currentMode", s_mode, 0},
+        {"preferredMode", s_mode, 0}, {"availableModes", s_modes, 0}, {"brightness", s_brightness, 0},
+        {"setBrightness:", r_nop, 0}, {NULL, NULL, 0}};
+    ns_methods("UIScreen", screen);
+    cg_init();
+    static const NsMethod mode[] = {{"size", sm_size, 0}, {NULL, NULL, 0}};
+    ns_methods("UIScreenMode", mode);
+
+    static const NsMethod device[] = {
+        {"currentDevice", d_current, 1}, {"model", d_model, 0}, {"localizedModel", d_model, 0},
+        {"systemName", d_systemName, 0}, {"systemVersion", d_systemVersion, 0}, {"name", d_name, 0},
+        {"uniqueIdentifier", d_udid, 0}, {"orientation", d_orientation, 0}, {"userInterfaceIdiom", d_idiom, 0},
+        {"isMultitaskingSupported", r_yes, 0}, {"beginGeneratingDeviceOrientationNotifications", r_nop, 0},
+        {"endGeneratingDeviceOrientationNotifications", r_nop, 0},
+        {"isGeneratingDeviceOrientationNotifications", r_yes, 0}, {"batteryLevel", d_battery, 0},
+        {"batteryState", d_batteryState, 0}, {"setBatteryMonitoringEnabled:", r_nop, 0},
+        {"isBatteryMonitoringEnabled", r_no, 0}, {"proximityState", r_no, 0},
+        {"setProximityMonitoringEnabled:", r_nop, 0}, {"isProximityMonitoringEnabled", r_no, 0},
+        {NULL, NULL, 0}};
+    ns_methods("UIDevice", device);
+
+    static const NsMethod colors[] = {
+        {"colorWithRed:green:blue:alpha:", col_rgba, 1}, {"colorWithWhite:alpha:", col_white, 1},
+        {"initWithRed:green:blue:alpha:", col_init_rgba, 0}, {"blackColor", col_black, 1},
+        {"whiteColor", col_whiteC, 1}, {"clearColor", col_clear, 1}, {"redColor", col_red, 1},
+        {"greenColor", col_green, 1}, {"blueColor", col_blue, 1}, {"grayColor", col_gray, 1},
+        {"darkGrayColor", col_dgray, 1}, {"lightGrayColor", col_lgray, 1}, {"yellowColor", col_yellow, 1},
+        {"orangeColor", col_orange, 1}, {"groupTableViewBackgroundColor", col_lgray, 1},
+        {"scrollViewTexturedBackgroundColor", col_dgray, 1}, {"colorWithPatternImage:", col_gray, 1},
+        {"colorWithAlphaComponent:", col_withAlpha, 0}, {"CGColor", col_cg, 0}, {"set", col_set, 0},
+        {"setFill", col_set, 0}, {"setStroke", col_set, 0}, {NULL, NULL, 0}};
+    ns_methods("UIColor", colors);
+
+    static const NsMethod fonts[] = {
+        {"systemFontOfSize:", font_sized, 1}, {"boldSystemFontOfSize:", font_sized, 1},
+        {"italicSystemFontOfSize:", font_sized, 1}, {"fontWithName:size:", font_sized, 1},
+        {"pointSize", font_size, 0}, {"fontName", font_name, 0}, {"familyName", font_name, 0},
+        {"lineHeight", font_lineHeight, 0}, {"fontWithSize:", font_withSize, 0}, {NULL, NULL, 0}};
+    ns_methods("UIFont", fonts);
+
+    static const NsMethod touch[] = {
+        {"locationInView:", t_locationInView, 0}, {"previousLocationInView:", t_prevInView, 0},
+        {"phase", t_phase, 0}, {"tapCount", t_taps, 0}, {"timestamp", t_time, 0}, {"view", t_view, 0},
+        {"window", t_window, 0}, {"dealloc", t_dealloc, 0}, {NULL, NULL, 0}};
+    ns_methods("UITouch", touch);
+    static const NsMethod event[] = {
+        {"allTouches", e_all, 0}, {"touchesForView:", e_forView, 0}, {"touchesForWindow:", e_forView, 0},
+        {"timestamp", e_time, 0}, {"type", e_type, 0}, {"subtype", e_type, 0}, {"dealloc", e_dealloc, 0},
+        {NULL, NULL, 0}};
+    ns_methods("UIEvent", event);
+
+    static const NsMethod accel[] = {
+        {"sharedAccelerometer", ac_shared, 1}, {"setDelegate:", ac_setDelegate, 0}, {"delegate", ac_delegate, 0},
+        {"setUpdateInterval:", ac_setInterval, 0}, {"updateInterval", ac_interval, 0}, {NULL, NULL, 0}};
+    ns_methods("UIAccelerometer", accel);
+    static const NsMethod acceleration[] = {
+        {"timestamp", acc_t, 0}, {"x", acc_x, 0}, {"y", acc_y, 0}, {"z", acc_z, 0}, {NULL, NULL, 0}};
+    ns_methods("UIAcceleration", acceleration);
+    static const NsMethod motion[] = {{"alloc", cm_alloc, 1}, {"allocWithZone:", cm_alloc, 1}, {NULL, NULL, 0}};
+    ns_methods("CMMotionManager", motion);
+
+    rt_blocks_init();
+    eagl_init();
+    movie_init();
+    music_init();
+}
